@@ -1,12 +1,28 @@
-import { FeatureFlags, getItemMap } from '@lightdash/common';
-import { Box, Text } from '@mantine/core';
-import { memo, useCallback, useMemo, useState, type FC } from 'react';
+import {
+    FeatureFlags,
+    getItemLabel,
+    getItemMap,
+    isField,
+    type PivotData,
+} from '@lightdash/common';
+import { Box, Loader, Text } from '@mantine/core';
+import { createWorkerFactory, useWorker } from '@shopify/react-web-worker';
+import {
+    memo,
+    useCallback,
+    useEffect,
+    useMemo,
+    useState,
+    type FC,
+} from 'react';
+import { ResultsViewMode } from './types';
 
 import {
     explorerActions,
     selectAdditionalMetrics,
     selectChartConfig,
     selectColumnOrder,
+    selectCustomDimensions,
     selectIsEditMode,
     selectPivotConfig,
     selectTableCalculations,
@@ -24,6 +40,7 @@ import type {
 import { useServerFeatureFlag } from '../../../hooks/useServerOrClientFeatureFlag';
 import { TrackSection } from '../../../providers/Tracking/TrackingProvider';
 import { SectionName } from '../../../types/Events';
+import PivotTable from '../../common/PivotTable';
 import Table from '../../common/Table';
 import { JsonViewerModal } from '../../JsonViewerModal';
 import CellContextMenu from './CellContextMenu';
@@ -35,6 +52,10 @@ import {
     MissingRequiredParameters,
     NoTableSelected,
 } from './ExplorerResultsNonIdealStates';
+
+const createWorker = createWorkerFactory(
+    () => import('@lightdash/common/src/pivot/pivotQueryResults'),
+);
 
 const getQueryStatus = (
     query: ReturnType<typeof useGetReadyQueryResults>,
@@ -57,13 +78,18 @@ const getQueryStatus = (
     }
 };
 
-export const ExplorerResults = memo(() => {
+type ExplorerResultsProps = {
+    viewMode: ResultsViewMode;
+};
+
+export const ExplorerResults = memo(({ viewMode }: ExplorerResultsProps) => {
     const dispatch = useExplorerDispatch();
     const columns = useColumns();
     const isEditMode = useExplorerSelector(selectIsEditMode);
     const activeTableName = useExplorerSelector(selectTableName);
     const additionalMetrics = useExplorerSelector(selectAdditionalMetrics);
     const tableCalculations = useExplorerSelector(selectTableCalculations);
+    const customDimensions = useExplorerSelector(selectCustomDimensions);
 
     // Get chart config for column properties
     const chartConfig = useExplorerSelector(selectChartConfig);
@@ -91,10 +117,13 @@ export const ExplorerResults = memo(() => {
     const explorerColumnOrder = useExplorerSelector(selectColumnOrder);
 
     const pivotConfig = useExplorerSelector(selectPivotConfig);
-    const hasPivotConfig = !!pivotConfig;
+    const hasPivotConfig = !!pivotConfig?.columns?.length;
+
+    // Check if grouped view is available (only when backend pivoting is enabled and we have pivot config)
+    const isSqlPivotEnabled = !!useSqlPivotResults?.enabled;
+    const canShowGroupedResults = isSqlPivotEnabled && hasPivotConfig;
 
     const resultsData = useMemo(() => {
-        const isSqlPivotEnabled = !!useSqlPivotResults?.enabled;
         const hasUnpivotedQuery = !!unpivotedQuery?.data?.queryUuid;
 
         // Check if we need unpivoted data (regardless of whether it's ready)
@@ -144,7 +173,7 @@ export const ExplorerResults = memo(() => {
 
         return result;
     }, [
-        useSqlPivotResults?.enabled,
+        isSqlPivotEnabled,
         unpivotedQuery,
         hasPivotConfig,
         unpivotedEnabled,
@@ -161,6 +190,24 @@ export const ExplorerResults = memo(() => {
         status,
         apiError,
     } = resultsData;
+
+    // Grouped results data - uses the main query which has pivoted data when backend pivoting is enabled
+    const groupedResultsData = useMemo(() => {
+        if (!canShowGroupedResults) {
+            return null;
+        }
+
+        const finalStatus = getQueryStatus(query, queryResults);
+        return {
+            rows: queryResults.rows,
+            totalResults: queryResults.totalResults,
+            isFetchingRows: queryResults.isFetchingRows && !queryResults.error,
+            fetchMoreRows: queryResults.fetchMoreRows,
+            status: finalStatus,
+            apiError: query.error ?? queryResults.error,
+            pivotDetails: queryResults.pivotDetails,
+        };
+    }, [canShowGroupedResults, query, queryResults]);
 
     const handleColumnOrderChange = useCallback(
         (order: string[]) => {
@@ -191,15 +238,124 @@ export const ExplorerResults = memo(() => {
     };
 
     const itemsMap = useMemo(() => {
-        if (exploreData) {
-            return getItemMap(
-                exploreData,
-                additionalMetrics,
-                tableCalculations,
-            );
+        return exploreData
+            ? getItemMap(
+                  exploreData,
+                  additionalMetrics,
+                  tableCalculations,
+                  customDimensions,
+              )
+            : undefined;
+    }, [exploreData, additionalMetrics, tableCalculations, customDimensions]);
+
+    // Field helper functions for PivotTable
+    const getField = useCallback(
+        (fieldId: string) => (itemsMap ? itemsMap[fieldId] : undefined),
+        [itemsMap],
+    );
+
+    const getFieldLabel = useCallback(
+        (fieldId: string | null | undefined) => {
+            if (!fieldId) return undefined;
+
+            // Check for custom label override from column properties first
+            const customLabel = columnProperties?.[fieldId]?.name;
+            if (customLabel) return customLabel;
+
+            // Fall back to default label from itemsMap
+            if (!itemsMap || !(fieldId in itemsMap)) return undefined;
+
+            const item = itemsMap[fieldId];
+            if (isField(item)) {
+                return item.label;
+            }
+            return getItemLabel(item);
+        },
+        [itemsMap, columnProperties],
+    );
+
+    // Web worker for converting pivoted data to PivotData format
+    const worker = useWorker(createWorker);
+    const [pivotTableData, setPivotTableData] = useState<{
+        loading: boolean;
+        data: PivotData | undefined;
+        error: string | undefined;
+    }>({
+        loading: false,
+        data: undefined,
+        error: undefined,
+    });
+
+    // Convert pivoted query results to PivotData format for PivotTable
+    useEffect(() => {
+        if (
+            !canShowGroupedResults ||
+            !queryResults.pivotDetails ||
+            queryResults.rows.length === 0 ||
+            !pivotConfig
+        ) {
+            setPivotTableData((prev) => {
+                if (
+                    prev.loading !== false ||
+                    prev.data !== undefined ||
+                    prev.error !== undefined
+                ) {
+                    return {
+                        loading: false,
+                        data: undefined,
+                        error: undefined,
+                    };
+                }
+                return prev;
+            });
+            return;
         }
-        return undefined;
-    }, [exploreData, additionalMetrics, tableCalculations]);
+
+        setPivotTableData((prev) => ({
+            ...prev,
+            loading: true,
+            error: undefined,
+        }));
+
+        worker
+            .convertSqlPivotedRowsToPivotData({
+                rows: queryResults.rows,
+                pivotDetails: queryResults.pivotDetails,
+                pivotConfig: {
+                    metricsAsRows: false,
+                    columnTotals: false,
+                    rowTotals: false,
+                    hiddenMetricFieldIds: [],
+                    columnOrder: explorerColumnOrder,
+                },
+                getField,
+                getFieldLabel,
+                groupedSubtotals: undefined,
+            })
+            .then((data) => {
+                setPivotTableData({
+                    loading: false,
+                    data,
+                    error: undefined,
+                });
+            })
+            .catch((e) => {
+                setPivotTableData({
+                    loading: false,
+                    data: undefined,
+                    error: e.message,
+                });
+            });
+    }, [
+        canShowGroupedResults,
+        queryResults.pivotDetails,
+        queryResults.rows,
+        pivotConfig,
+        explorerColumnOrder,
+        getField,
+        getFieldLabel,
+        worker,
+    ]);
 
     const cellContextMenu = useCallback(
         (props: any) => (
@@ -268,29 +424,91 @@ export const ExplorerResults = memo(() => {
             />
         );
 
+    const showGroupedView =
+        viewMode === ResultsViewMode.GROUPED && groupedResultsData;
+
+    // Render grouped view content
+    const renderGroupedView = () => {
+        if (pivotTableData.loading || groupedResultsData?.isFetchingRows) {
+            return (
+                <Box
+                    style={{
+                        display: 'flex',
+                        justifyContent: 'center',
+                        alignItems: 'center',
+                        minHeight: 200,
+                    }}
+                >
+                    <Loader />
+                </Box>
+            );
+        }
+
+        if (pivotTableData.error) {
+            return (
+                <Text c="red" ta="center">
+                    Error loading grouped results: {pivotTableData.error}
+                </Text>
+            );
+        }
+
+        if (!pivotTableData.data) {
+            return <IdleState />;
+        }
+
+        return (
+            <PivotTable
+                data={pivotTableData.data}
+                conditionalFormattings={[]}
+                minMaxMap={undefined}
+                hideRowNumbers={false}
+                getFieldLabel={getFieldLabel}
+                getField={getField}
+                showSubtotals={false}
+                isMinimal={false}
+            />
+        );
+    };
+
     return (
         <TrackSection name={SectionName.RESULTS_TABLE}>
             <Box px="xs" py="lg" data-testid="results-table-container">
-                <Table
-                    status={status}
-                    errorDetail={apiError?.error}
-                    data={rows || []}
-                    totalRowsCount={totalRows || 0}
-                    isFetchingRows={isFetchingRows}
-                    fetchMoreRows={fetchMoreRows}
-                    columns={columns}
-                    columnOrder={explorerColumnOrder}
-                    onColumnOrderChange={handleColumnOrderChange}
-                    cellContextMenu={cellContextMenu}
-                    headerContextMenu={
-                        isEditMode ? ColumnHeaderContextMenu : undefined
-                    }
-                    idleState={IdleState}
-                    pagination={pagination}
-                    footer={footer}
-                    showSubtotals={false}
-                    columnProperties={columnProperties}
-                />
+                {showGroupedView ? (
+                    // Grouped results view - shows pivoted data with hierarchical headers
+                    // Match approximate height of the paginated results table
+                    <Box
+                        style={{
+                            minHeight: 300,
+                            maxHeight: 450,
+                            overflow: 'auto',
+                        }}
+                    >
+                        {renderGroupedView()}
+                    </Box>
+                ) : (
+                    // Regular results view - shows unpivoted data
+                    <Table
+                        status={status}
+                        errorDetail={apiError?.error}
+                        data={rows || []}
+                        totalRowsCount={totalRows || 0}
+                        isFetchingRows={isFetchingRows}
+                        fetchMoreRows={fetchMoreRows}
+                        columns={columns}
+                        columnOrder={explorerColumnOrder}
+                        onColumnOrderChange={handleColumnOrderChange}
+                        cellContextMenu={cellContextMenu}
+                        headerContextMenu={
+                            isEditMode ? ColumnHeaderContextMenu : undefined
+                        }
+                        idleState={IdleState}
+                        pagination={pagination}
+                        footer={footer}
+                        showSubtotals={false}
+                        columnProperties={columnProperties}
+                    />
+                )}
+
                 <JsonViewerModal
                     heading={`Field: ${expandData.name}`}
                     jsonObject={expandData.jsonObject}
