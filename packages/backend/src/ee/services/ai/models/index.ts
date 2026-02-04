@@ -17,7 +17,7 @@ export { MODEL_PRESETS };
 // Fast models for lightweight tasks (text generation, summaries, etc.)
 // These are cheaper and faster than default models
 const FAST_MODELS: Record<ModelPresetProvider, string> = {
-    openai: 'gpt-4o-mini',
+    openai: 'gpt-5-mini',
     anthropic: 'claude-haiku-4-5',
     bedrock: 'claude-haiku-4-5',
 };
