@@ -48,7 +48,11 @@ import {
     useDeleteMetricsTreeEdge,
 } from '../../hooks/useMetricsTree';
 import { useTreeNodePosition } from '../../hooks/useTreeNodePosition';
-import { TimeFramePicker } from '../visualization/TimeFramePicker';
+import { CanvasTimeFramePicker } from '../visualization/CanvasTimeFramePicker';
+import {
+    DEFAULT_CANVAS_TIME_OPTION,
+    type CanvasTimeOption,
+} from '../visualization/canvasTimeFramePickerOptions';
 import DefaultEdge from './TreeComponents/edges/DefaultEdge';
 import CollapsedNode, {
     type CollapsedNodeData,
@@ -89,8 +93,6 @@ type Props = {
 enum STATIC_NODE_TYPES {
     UNCONNECTED = 'UNCONNECTED',
 }
-
-const DEFAULT_TIME_FRAME = TimeFrames.MONTH; // TODO: this should be dynamic
 
 type MetricTreeNode = ExpandedNodeData | CollapsedNodeData | FreeGroupNodeData;
 
@@ -283,7 +285,19 @@ const Canvas: FC<Props> = ({ metrics, edges, viewOnly }) => {
     const nodesInitialized = useNodesInitialized();
     const [isLayoutReady, setIsLayoutReady] = useState(false);
     const { showToastInfo } = useToaster();
-    const [timeFrame, setTimeFrame] = useState<TimeFrames>(DEFAULT_TIME_FRAME);
+    const [canvasTimeOption, setCanvasTimeOption] = useState<CanvasTimeOption>(
+        DEFAULT_CANVAS_TIME_OPTION,
+    );
+
+    // Derive timeFrame and rollingDays from the canvas time option
+    const timeFrame =
+        canvasTimeOption.type === 'calendar'
+            ? canvasTimeOption.timeFrame
+            : TimeFrames.DAY; // Default for rolling (used for granularity)
+    const rollingDays =
+        canvasTimeOption.type === 'rolling'
+            ? canvasTimeOption.rollingDays
+            : undefined;
 
     const { containsNode: unconnectGroupContainsNode } = useTreeNodePosition(
         STATIC_NODE_TYPES.UNCONNECTED,
@@ -340,12 +354,13 @@ const Canvas: FC<Props> = ({ metrics, edges, viewOnly }) => {
                     tableName: metric.tableName,
                     metricName: metric.name,
                     timeFrame,
+                    rollingDays,
                     isEdgeTarget,
                     isEdgeSource,
                 },
             };
         });
-    }, [metrics, initialEdges, timeFrame]);
+    }, [metrics, initialEdges, timeFrame, rollingDays]);
 
     const [currentNodes, setCurrentNodes, onNodesChange] =
         useNodesState(initialNodes);
@@ -554,11 +569,11 @@ const Canvas: FC<Props> = ({ metrics, edges, viewOnly }) => {
                 ...node,
                 data:
                     'timeFrame' in node.data
-                        ? { ...node.data, timeFrame }
+                        ? { ...node.data, timeFrame, rollingDays }
                         : node.data,
             })),
         );
-    }, [timeFrame, setCurrentNodes]);
+    }, [timeFrame, rollingDays, setCurrentNodes]);
 
     const addNodeChanges = useMemo<NodeAddChange<MetricTreeNode>[]>(() => {
         return initialNodes
@@ -614,9 +629,9 @@ const Canvas: FC<Props> = ({ metrics, edges, viewOnly }) => {
                                 <Text fz={14} fw={500} c="ldGray.6">
                                     Canvas mode:
                                 </Text>
-                                <TimeFramePicker
-                                    value={timeFrame}
-                                    onChange={setTimeFrame}
+                                <CanvasTimeFramePicker
+                                    value={canvasTimeOption}
+                                    onChange={setCanvasTimeOption}
                                 />
                             </>
                         ) : (
